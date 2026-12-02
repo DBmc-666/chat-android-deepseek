@@ -7,24 +7,24 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,12 +50,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yg.dschat.Ds
-import com.yg.dschat.DsTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 备忘库管理：用户自己查找、编辑、删除。助手只能通过工具弃置，不能物理删除。 */
+/**
+ * 备忘库：文件夹（可嵌套）+ 笔记。
+ * 助手只能通过工具弃置条目，物理删除只有用户能做。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
@@ -63,35 +65,62 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
     val main = remember { Handler(Looper.getMainLooper()) }
 
     var notes by remember { mutableStateOf<List<Note>>(emptyList()) }
+    var subFolders by remember { mutableStateOf<List<Pair<Folder, Int>>>(emptyList()) }
     var query by remember { mutableStateOf("") }
     var loaded by remember { mutableStateOf(false) }
-    /** null=列表；""=新建；其它=编辑对应 id */
+    var currentFolder by remember { mutableStateOf<String?>(null) }
+    var path by remember { mutableStateOf<List<Pair<String?, String>>>(listOf(null to "备忘")) }
     var editor by remember { mutableStateOf<String?>(null) }
+    var newFolderDialog by remember { mutableStateOf(false) }
 
     fun reload() {
         Thread {
-            val list = runCatching {
-                if (query.isBlank()) {
-                    store.queryNotes(needle = "", limit = 200).map { it.note }
-                } else {
-                    store.queryNotes(needle = query, limit = 200).map { it.note }
-                }
+            val fs = runCatching {
+                store.folders()
+                    .filter { it.parentId == currentFolder }
+                    .map { it to store.countIn(it.id) }
             }.getOrDefault(emptyList())
+            val ns = runCatching {
+                store.queryNotes(needle = query, folderId = currentFolder, limit = 200).map { it.note }
+            }.getOrDefault(emptyList())
+            val p = runCatching {
+                if (currentFolder == null) {
+                    listOf<Pair<String?, String>>(null to "备忘")
+                } else {
+                    val parts = store.folderPath(currentFolder!!).split('/').filter { it.isNotBlank() }
+                    var acc: String? = null
+                    val all = store.folders()
+                    val built = ArrayList<Pair<String?, String>>()
+                    built.add(null to "备忘")
+                    for (name in parts) {
+                        acc = all.firstOrNull {
+                            it.name == name && it.parentId == acc
+                        }?.id ?: acc
+                        built.add(acc to name)
+                    }
+                    built
+                }
+            }.getOrDefault(listOf<Pair<String?, String>>(null to "备忘"))
             main.post {
-                notes = list
+                subFolders = fs
+                notes = ns
+                path = p
                 loaded = true
             }
         }.start()
     }
 
-    LaunchedEffect(query) { reload() }
+    LaunchedEffect(currentFolder, query) { reload() }
 
-    androidx.activity.compose.BackHandler { onBack() }
+    androidx.activity.compose.BackHandler {
+        if (currentFolder != null) currentFolder = path.getOrNull(path.size - 2)?.first else onBack()
+    }
 
     if (editor != null) {
         NoteEditScreen(
             store = store,
             noteId = editor!!.ifBlank { null },
+            defaultFolder = currentFolder,
             onBack = {
                 editor = null
                 reload()
@@ -114,7 +143,10 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        val parent = if (path.size >= 2) path[path.size - 2].first else null
+                        if (currentFolder != null) currentFolder = parent else onBack()
+                    }) {
                         Box(
                             Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(colors.layer3),
                             contentAlignment = Alignment.Center,
@@ -129,6 +161,9 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { newFolderDialog = true }) {
+                        Icon(Icons.Default.CreateNewFolder, "新建文件夹", tint = colors.labelSecondary)
+                    }
                     IconButton(onClick = { editor = "" }) {
                         Icon(Icons.Default.Add, "新建备忘", tint = colors.labelPrimary)
                     }
@@ -138,6 +173,22 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().padding(horizontal = 16.dp)) {
+            // 面包屑
+            if (path.size > 1) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        path.joinToString(" / ") { it.second },
+                        fontSize = 12.sp,
+                        color = colors.labelTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             // 搜索框
             Row(
                 Modifier
@@ -168,9 +219,9 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
 
             Spacer(Modifier.height(12.dp))
 
-            if (loaded && notes.isEmpty()) {
+            if (loaded && notes.isEmpty() && subFolders.isEmpty()) {
                 Text(
-                    if (query.isBlank()) "还没有备忘。对话里打开「备忘」开关，让助手帮你记，或点右上角新建。"
+                    if (query.isBlank()) "这里还没有内容。点右上角新建笔记或文件夹。"
                     else "没有匹配「$query」的备忘。",
                     modifier = Modifier.padding(top = 24.dp),
                     fontSize = 13.sp,
@@ -182,13 +233,68 @@ fun MemoListScreen(store: NoteStore, onBack: () -> Unit) {
             LazyColumn(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
             ) {
-                items(notes, key = { it.id }) { n ->
+                items(subFolders, key = { "f_" + it.first.id }) { (f, cnt) ->
+                    FolderRow(name = f.name, count = cnt) { currentFolder = f.id }
+                }
+                items(notes, key = { "n_" + it.id }) { n ->
                     NoteRow(n) { editor = n.id }
                 }
             }
         }
+    }
+
+    if (newFolderDialog) {
+        NewFolderDialog(
+            onDismiss = { newFolderDialog = false },
+            onCreate = { name ->
+                Thread {
+                    runCatching {
+                        if (currentFolder == null) {
+                            store.ensureFolderPath(name)
+                        } else {
+                            store.ensureFolderPath(store.folderPath(currentFolder!!) + "/" + name)
+                        }
+                    }
+                    main.post {
+                        newFolderDialog = false
+                        reload()
+                    }
+                }.start()
+            },
+        )
+    }
+}
+
+@Composable
+private fun FolderRow(name: String, count: Int, onClick: () -> Unit) {
+    val colors = Ds.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.layer2)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Default.Folder,
+            null,
+            tint = colors.labelSecondary,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            name,
+            modifier = Modifier.weight(1f),
+            fontSize = 15.sp,
+            color = colors.labelPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text("$count 条", fontSize = 12.sp, color = colors.labelTertiary)
     }
 }
 
@@ -232,4 +338,49 @@ private fun NoteRow(note: Note, onClick: () -> Unit) {
             )
         }
     }
+}
+
+@Composable
+private fun NewFolderDialog(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
+    val colors = Ds.colors
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建文件夹") },
+        text = {
+            Column {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.layer3)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (name.isEmpty()) {
+                        Text("文件夹名", fontSize = 14.sp, color = colors.labelTertiary)
+                    }
+                    BasicTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = TextStyle(fontSize = 14.sp, color = colors.labelPrimary),
+                        cursorBrush = SolidColor(colors.brand),
+                        singleLine = true,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "会建在当前文件夹下。也可以用「a/b」一次建出多层。",
+                    fontSize = 11.sp,
+                    color = colors.labelTertiary,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { if (name.isNotBlank()) onCreate(name.trim()) }) { Text("创建") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }

@@ -16,6 +16,7 @@ object MemoTools {
     const val NAME_SEARCH = "memo_search"
     const val NAME_READ = "memo_read"
     const val NAME_SAVE = "memo_save"
+    const val NAME_FOLDERS = "memo_folders"
 
     /** 单条工具结果上限，防止一整篇长文把上下文撑爆 */
     private const val MAX_RESULT_CHARS = 6000
@@ -104,6 +105,19 @@ object MemoTools {
         )
         put(
             JSONObject()
+                .put("name", NAME_FOLDERS)
+                .put(
+                    "description",
+                    "列出备忘库里的文件夹结构（含层级和每层笔记数）。" +
+                        "保存笔记前可以先看一眼，避免建出重复或命名不一致的文件夹。"
+                )
+                .put(
+                    "input_schema",
+                    JSONObject().put("type", "object").put("properties", JSONObject())
+                )
+        )
+        put(
+            JSONObject()
                 .put("name", NAME_SAVE)
                 .put(
                     "description",
@@ -120,18 +134,46 @@ object MemoTools {
                                 .put("title", JSONObject().put("type", "string").put("description", "标题，简短"))
                                 .put("content", JSONObject().put("type", "string").put("description", "正文"))
                                 .put("id", JSONObject().put("type", "string").put("description", "要改写的备忘 id，新建时不传"))
+                                .put(
+                                    "folder",
+                                    JSONObject().put("type", "string")
+                                        .put(
+                                            "description",
+                                            "目标文件夹路径，如「工作/项目A」，不存在会自动创建；不传表示根目录"
+                                        )
+                                )
                         )
                         .put("required", JSONArray().put("title").put("content"))
                 )
         )
     }
 
-    /** 执行一次工具调用，返回给模型的文本结果 */
+    /** 把一段内容存进备忘库 */
     fun execute(store: NoteStore, name: String, input: JSONObject): String = when (name) {
         NAME_SEARCH -> search(store, input)
         NAME_READ -> read(store, input)
         NAME_SAVE -> save(store, input)
+        NAME_FOLDERS -> listFolders(store)
         else -> "未知工具：$name"
+    }
+
+    private fun listFolders(store: NoteStore): String {
+        val all = runCatching { store.folders() }.getOrDefault(emptyList())
+        if (all.isEmpty()) {
+            return "还没有文件夹。可以在 memo_save 里用 folder 参数指定路径（如「工作/项目A」），会自动创建。"
+        }
+        val byParent = all.groupBy { it.parentId }
+        val sb = StringBuilder("文件夹结构：\n")
+        fun walk(parent: String?, depth: Int) {
+            byParent[parent].orEmpty().sortedBy { it.name }.forEach { f ->
+                val n = runCatching { store.countIn(f.id) }.getOrDefault(0)
+                sb.append("  ".repeat(depth)).append("- ").append(f.name)
+                    .append("（").append(n).append(" 条）\n")
+                if (depth < 8) walk(f.id, depth + 1)
+            }
+        }
+        walk(null, 0)
+        return cap(sb.toString())
     }
 
     private fun search(store: NoteStore, input: JSONObject): String {
@@ -167,6 +209,13 @@ object MemoTools {
         val content = input.optString("content").trim()
         if (title.isBlank() || content.isBlank()) return "标题和正文都不能为空"
         val id = input.optString("id").trim()
+        val folderPath = input.optString("folder").trim()
+        // 路径不存在就逐级创建，返回最末级 id
+        val folderId = if (folderPath.isBlank()) {
+            null
+        } else {
+            runCatching { store.ensureFolderPath(folderPath) }.getOrNull()
+        }
 
         if (id.isNotBlank()) {
             val old = runCatching { store.note(id) }.getOrNull() ?: return "找不到 id 为 $id 的备忘。"
@@ -174,18 +223,21 @@ object MemoTools {
             val saved = runCatching {
                 store.saveContent(id = id, title = title, body = content, origin = "ai:memo_save")
             }.getOrNull() ?: return "改写失败"
-            return "已更新备忘《${saved.title}》（id=${saved.id}）"
+            if (folderId != null) runCatching { store.setFlags(id, folderId = folderId) }
+            val where = if (folderId != null) "，已归入「$folderPath」" else ""
+            return "已更新备忘《${saved.title}》（id=${saved.id}）$where"
         }
 
-        // 新建：同名拦截，避免模型反复堆同名条目
-        val dup = runCatching { store.existsTitle(title, null) }.getOrNull()
+        // 新建：同目录下同名拦截，避免模型反复堆同名条目
+        val dup = runCatching { store.existsTitle(title, folderId) }.getOrNull()
         if (dup != null) {
-            return "已存在同名备忘《${dup.title}》（id=${dup.id}）。如需修改请用 memo_save 并带上这个 id。"
+            return "该目录下已存在同名备忘《${dup.title}》（id=${dup.id}）。如需修改请用 memo_save 并带上这个 id。"
         }
         val created = runCatching {
-            store.createNote(title = title, body = content, keywords = emptyList())
+            store.createNote(title = title, body = content, keywords = emptyList(), folderId = folderId)
         }.getOrNull() ?: return "保存失败"
-        return "已保存备忘《${created.title}》（id=${created.id}）"
+        val where = if (folderPath.isNotBlank()) "，归入「$folderPath」" else ""
+        return "已保存备忘《${created.title}》（id=${created.id}）$where"
     }
 
     private fun cap(s: String): String =

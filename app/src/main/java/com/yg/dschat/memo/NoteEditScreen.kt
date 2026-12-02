@@ -60,6 +60,7 @@ import java.util.Locale
 fun NoteEditScreen(
     store: NoteStore,
     noteId: String?,
+    defaultFolder: String? = null,
     onBack: () -> Unit,
     onChanged: () -> Unit,
 ) {
@@ -86,7 +87,7 @@ fun NoteEditScreen(
         Thread {
             runCatching {
                 if (noteId == null) {
-                    store.createNote(title = safeTitle, body = b)
+                    store.createNote(title = safeTitle, body = b, folderId = defaultFolder)
                 } else {
                     store.saveContent(noteId, safeTitle, b, origin = "user")
                 }

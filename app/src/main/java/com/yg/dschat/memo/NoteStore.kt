@@ -266,6 +266,76 @@ class NoteStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, SCH
         id
     }
 
+    // ── 文件夹（可嵌套）──────────────────────────────────────────────────────
+
+    /**
+     * 按 "工作/项目A/周报" 这样的路径逐级创建并返回最末级 id。
+     * 已存在的层级直接复用，不会重复建同名兄弟。
+     */
+    fun ensureFolderPath(path: String): String? = tx { db ->
+        val parts = path.split('/', '\\').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return@tx null
+        var parent: String? = null
+        for (p in parts) {
+            parent = findOrCreateChild(db, p, parent)
+        }
+        parent
+    }
+
+    private fun findOrCreateChild(db: SQLiteDatabase, name: String, parentId: String?): String {
+        db.rawQuery(
+            "SELECT id FROM folder WHERE name = ? COLLATE NOCASE AND IFNULL(parent_id,'') = ?",
+            arrayOf(name, parentId ?: ""),
+        ).use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        val id = newId()
+        db.execSQL(
+            "INSERT INTO folder(id, name, parent_id, sort, created_at) VALUES(?, ?, ?, 0, ?)",
+            arrayOf<Any?>(id, name, parentId, System.currentTimeMillis()),
+        )
+        return id
+    }
+
+    /** 反查某个文件夹的完整路径，如 "工作/项目A" */
+    fun folderPath(id: String): String {
+        val all = folders().associateBy { it.id }
+        val parts = ArrayList<String>()
+        var cur = all[id]
+        var guard = 0
+        while (cur != null && guard++ < 32) {
+            parts.add(0, cur.name)
+            cur = cur.parentId?.let { all[it] }
+        }
+        return parts.joinToString("/")
+    }
+
+    /** 某文件夹下的笔记数量（不含子文件夹） */
+    fun countIn(folderId: String?): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM note WHERE deleted_at = 0 AND abandoned_at = 0 AND archived = 0 " +
+                "AND IFNULL(folder_id,'') = ?",
+            arrayOf(folderId ?: ""),
+        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+
+    /** 重命名文件夹 */
+    fun renameFolder(id: String, name: String) {
+        writableDatabase.execSQL(
+            "UPDATE folder SET name = ? WHERE id = ?",
+            arrayOf<Any?>(name.trim(), id),
+        )
+    }
+
+    /** 删除文件夹：其下笔记回到根目录，子文件夹一并上移，不删任何笔记 */
+    fun deleteFolder(id: String) {
+        writableDatabase.execSQL("UPDATE note SET folder_id = NULL WHERE folder_id = ?", arrayOf<Any?>(id))
+        writableDatabase.execSQL(
+            "UPDATE folder SET parent_id = (SELECT parent_id FROM folder WHERE id = ?) WHERE parent_id = ?",
+            arrayOf<Any?>(id, id),
+        )
+        writableDatabase.execSQL("DELETE FROM folder WHERE id = ?", arrayOf<Any?>(id))
+    }
+
     fun tags(): List<Tag> =
         readableDatabase.rawQuery(
             """
